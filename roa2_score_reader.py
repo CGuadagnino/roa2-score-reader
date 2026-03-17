@@ -1,30 +1,3 @@
-"""
-RoA2 Stage Select Screen - Score Reader
-========================================
-Extracts the set score and player names from Rivals of Aether II
-stage select screenshots using OpenCV color detection + Tesseract OCR.
-
-No ML required. Works at any capture resolution (720p, 1080p, 1440p)
-since all coordinates are resolution-relative.
-
-Detection approach:
-  - Score boxes: dynamic scan of the bottom strip, classify each box
-    as empty (dark purple center) or filled (P1 win / P2 win) based
-    on the border color's BGR channel ratio.
-  - Player names: find bright (white) text clusters in the P1/P2 panel
-    regions, isolate text columns, upscale, and OCR with Tesseract.
-
-Usage:
-    # Single screenshot
-    python roa2_score_reader.py screenshot.png
-
-    # With debug overlay
-    python roa2_score_reader.py --debug screenshot.png
-
-    # Best-of-3 mode (default is best-of-5)
-    python roa2_score_reader.py --bo3 screenshot.png
-"""
-
 import sys
 import json
 import cv2
@@ -37,10 +10,6 @@ except ImportError:
     HAS_TESSERACT = False
 
 
-# ===================================================================
-# SCORE BOX DETECTION
-# ===================================================================
-
 def find_score_boxes(img: np.ndarray) -> list[tuple[int, int, int, int]]:
     """
     Dynamically locate score boxes by scanning the bottom strip.
@@ -49,18 +18,27 @@ def find_score_boxes(img: np.ndarray) -> list[tuple[int, int, int, int]]:
     h, w = img.shape[:2]
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
-    # Vertical extent: scan bottom-up to avoid the stage carousel
+    # Vertical extent: scan bottom-up, skip thin strips (version text etc)
     x_mid = w // 2
     y_top = y_bot = 0
     in_region = False
+    region_bot = 0
+    min_region_height = int(h * 0.04)  # score boxes are at least 4% of height
+
     for y in range(h - 1, int(h * 0.80), -1):
         v = gray[y, x_mid]
         if not in_region and v > 25:
-            y_bot = y
+            region_bot = y
             in_region = True
         elif in_region and v <= 18:
-            y_top = y
-            break
+            region_height = region_bot - y
+            if region_height >= min_region_height:
+                y_top = y
+                y_bot = region_bot
+                break
+            # Too thin, keep scanning
+            in_region = False
+
     if y_top == 0:
         y_top = int(h * 0.88)
     if y_bot == 0:
@@ -188,11 +166,6 @@ def detect_score(img: np.ndarray, best_of: int = 5) -> dict:
 
     return {"boxes": results, "p1_score": p1, "p2_score": p2}
 
-
-# ===================================================================
-# PLAYER NAME OCR
-# ===================================================================
-
 def _find_text_cols(strip_gray: np.ndarray, threshold: int = 160):
     """Find the rightmost cluster of bright columns (text after icon)."""
     bright = strip_gray > threshold
@@ -246,24 +219,81 @@ def read_player_names(img: np.ndarray) -> tuple[str, str]:
     p2 = _ocr_strip(img, y1, y2, int(w * 0.68), int(w * 0.82), threshold=160)
     return p1, p2
 
+ROSTER = [
+    "CLAIREN", "FLEET", "FORSBURN", "KRAGG", "LOXODONT",
+    "MAYPUL", "ORCANE", "RANNO", "WRASTOR", "ZETTERBURN",
+    "ETALUS", "OLYMPIA", "ABSA", "GALVAN",
+    "LA REINA", "SLADE",
+]
 
-# ===================================================================
-# SET STATE TRACKER
-# ===================================================================
 
+def _fuzzy_match_character(ocr_text: str) -> str:
+    """Match raw OCR output to the closest character in the RoA2 roster."""
+    if not ocr_text:
+        return ""
+
+    text = ocr_text.upper().strip()
+
+    # Direct match
+    for name in ROSTER:
+        if text == name.replace(" ", ""):
+            return name
+
+    best_name = ""
+    best_score = 0
+
+    for name in ROSTER:
+        clean = name.replace(" ", "")
+
+        # Roster name contained in OCR text (handles leading junk)
+        if clean in text:
+            return name
+
+        # OCR text contained in roster name (handles partial reads)
+        if text in clean:
+            score = len(text) / len(clean)
+            if score > best_score:
+                best_score = score
+                best_name = name
+            continue
+
+        # Alignment-based similarity (handles OCR char substitutions)
+        max_common = 0
+        for offset in range(-len(text), len(clean)):
+            common = sum(
+                1 for i in range(len(text))
+                if 0 <= i + offset < len(clean) and text[i] == clean[i + offset]
+            )
+            max_common = max(max_common, common)
+
+        score = max_common / max(len(text), len(clean))
+        if score > best_score:
+            best_score = score
+            best_name = name
+
+    return best_name if best_score > 0.5 else ""
+
+
+def read_characters(img: np.ndarray) -> tuple[str, str]:
+    """Return (p1_character, p2_character) from the bottom panel."""
+    h, w = img.shape[:2]
+    y1, y2 = int(h * 0.93), int(h * 0.96)
+
+    p1_raw = _ocr_strip(img, y1, y2, int(w * 0.10), int(w * 0.32), threshold=120)
+    p2_raw = _ocr_strip(img, y1, y2, int(w * 0.68), int(w * 0.82), threshold=120)
+
+    p1 = _fuzzy_match_character(p1_raw)
+    p2 = _fuzzy_match_character(p2_raw)
+    return p1, p2
 class SetTracker:
-    """
-    Maintains the state of a set across multiple stage select readings.
 
-    Tracks per-game results and caches player names from the first read.
-    Character detection is stubbed out for future template-matching
-    against captured in-game icon references.
-    """
 
     def __init__(self, best_of: int = 5):
         self.best_of = best_of
         self.p1_name: str = ""
         self.p2_name: str = ""
+        self.p1_char: str = ""
+        self.p2_char: str = ""
         self.games: list[dict] = []
         self._prev_score = (0, 0)
 
@@ -281,12 +311,20 @@ class SetTracker:
             if p2:
                 self.p2_name = p2
 
+        # Read current characters (update every frame since players
+        # can switch between games)
+        c1, c2 = read_characters(img)
+        if c1:
+            self.p1_char = c1
+        if c2:
+            self.p2_char = c2
+
         # Detect score
         score = detect_score(img, self.best_of)
         p1_score = score["p1_score"]
         p2_score = score["p2_score"]
 
-        # If score advanced, record new game(s)
+        # If score advanced, record new game(s) with current characters
         new_p1 = p1_score - self._prev_score[0]
         new_p2 = p2_score - self._prev_score[1]
 
@@ -294,16 +332,16 @@ class SetTracker:
             self.games.append({
                 "game": len(self.games) + 1,
                 "winner": "p1",
-                "p1_char": None,   # future: template match
-                "p2_char": None,
+                "p1_char": self.p1_char or None,
+                "p2_char": self.p2_char or None,
             })
 
         for _ in range(new_p2):
             self.games.append({
                 "game": len(self.games) + 1,
                 "winner": "p2",
-                "p1_char": None,
-                "p2_char": None,
+                "p1_char": self.p1_char or None,
+                "p2_char": self.p2_char or None,
             })
 
         self._prev_score = (p1_score, p2_score)
@@ -316,6 +354,8 @@ class SetTracker:
         return {
             "p1_name": self.p1_name,
             "p2_name": self.p2_name,
+            "p1_char": self.p1_char,
+            "p2_char": self.p2_char,
             "p1_score": p1,
             "p2_score": p2,
             "set_score": f"{p1}-{p2}",
@@ -327,13 +367,11 @@ class SetTracker:
         """Reset for a new set."""
         self.p1_name = ""
         self.p2_name = ""
+        self.p1_char = ""
+        self.p2_char = ""
         self.games = []
         self._prev_score = (0, 0)
 
-
-# ===================================================================
-# SINGLE-SHOT EXTRACTION (for CLI / testing)
-# ===================================================================
 
 def extract(img_path: str, best_of: int = 5, debug: bool = False) -> dict:
     """One-shot: load image, detect score + names, return state."""
@@ -393,7 +431,9 @@ def main():
     print("=" * 48)
     for g in result["games"]:
         winner = result["p1_name"] if g["winner"] == "p1" else result["p2_name"]
-        print(f"  Game {g['game']}: {winner} wins")
+        w_char = g.get("p1_char") if g["winner"] == "p1" else g.get("p2_char")
+        char_str = f" {w_char}" if w_char else ""
+        print(f"  Game {g['game']}: {winner} wins{char_str}")
     remaining = best_of - len(result["games"])
     for i in range(remaining):
         print(f"  Game {len(result['games']) + i + 1}: ---")

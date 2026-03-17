@@ -1,40 +1,3 @@
-"""
-RoA2 Live Score Reader - OBS Integration
-==========================================
-Captures frames from OBS via WebSocket, detects the stage select screen,
-reads the set score + player names, and writes output files that OBS
-can display via Text (GDI+) sources.
-
-Requirements:
-    pip install obsws-python opencv-python-headless pytesseract numpy
-
-    OBS must have the WebSocket server enabled:
-      Tools > WebSocket Server Settings > Enable WebSocket server
-
-Usage:
-    python roa2_obs_live.py                    # defaults: localhost:4455, bo5
-    python roa2_obs_live.py --bo3              # best of 3
-    python roa2_obs_live.py --port 4455        # custom port
-    python roa2_obs_live.py --password secret  # if password is set
-    python roa2_obs_live.py --source "Game"    # OBS source name to capture
-
-Output files (written to ./score_output/):
-    p1_name.txt        "DEX"
-    p2_name.txt        "LOOM"
-    score.txt           "1 - 2"
-    p1_score.txt        "1"
-    p2_score.txt        "2"
-    set_state.json      full state with per-game results
-
-    Point OBS Text (GDI+) sources at these files with "Read from file"
-    and they'll auto-update live.
-
-Controls:
-    Press Ctrl+C to stop.
-    The script resets automatically when it detects a new set
-    (score goes back to 0-0 with different player names).
-"""
-
 import sys
 import os
 import json
@@ -63,9 +26,7 @@ except ImportError:
     HAS_OBS = False
 
 
-# ===================================================================
 # STAGE SELECT SCREEN DETECTION
-# ===================================================================
 
 def is_stage_select(img: np.ndarray) -> bool:
     """
@@ -102,11 +63,9 @@ def is_stage_select(img: np.ndarray) -> bool:
     return len(boxes) >= 3
 
 
-# ===================================================================
-# OBS FRAME CAPTURE
-# ===================================================================
+# OBS stuffs 
 
-def capture_frame_obs(client, source_name: str = None) -> np.ndarray | None:
+def capture_frame_obs(client, source_name: str = None) -> np.ndarray | None: # type: ignore
     """
     Capture a frame from OBS via WebSocket.
 
@@ -132,6 +91,13 @@ def capture_frame_obs(client, source_name: str = None) -> np.ndarray | None:
         img_bytes = base64.b64decode(img_data)
         img_array = np.frombuffer(img_bytes, dtype=np.uint8)
         frame = cv2.imdecode(img_array, cv2.IMREAD_COLOR)
+
+        # Auto-crop black borders (common with game capture sources)
+        if frame is not None:
+            frame = _crop_black_borders(frame)
+            OUTPUT_DIR.mkdir(exist_ok=True)
+            cv2.imwrite(str(OUTPUT_DIR / "last_frame.png"), frame)
+
         return frame
 
     except Exception as e:
@@ -145,19 +111,35 @@ def _get_current_scene(client) -> str:
     return resp.scene_name
 
 
-# ===================================================================
-# FILE-BASED FRAME CAPTURE (fallback / testing without OBS)
-# ===================================================================
+def _crop_black_borders(frame: np.ndarray, threshold: int = 15) -> np.ndarray:
+    """
+    Crop black borders from a frame. Game capture sources in OBS often
+    have black padding when the game resolution doesn't match the canvas.
+    """
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    rows = np.where(gray.max(axis=1) > threshold)[0]
+    cols = np.where(gray.max(axis=0) > threshold)[0]
+
+    if len(rows) == 0 or len(cols) == 0:
+        return frame
+
+    y1, y2 = rows[0], rows[-1] + 1
+    x1, x2 = cols[0], cols[-1] + 1
+
+    # Only crop if borders are significant (> 5% of dimension)
+    h, w = frame.shape[:2]
+    if (y2 - y1) < h * 0.8 or (x2 - x1) < w * 0.8:
+        return frame  # too much would be cropped, probably not borders
+
+    cropped = frame[y1:y2, x1:x2]
+    return cropped
+
 
 def capture_frame_file(path: str) -> np.ndarray | None:
     """Load a frame from a file (for testing)."""
     img = cv2.imread(path)
     return img
 
-
-# ===================================================================
-# OUTPUT WRITER
-# ===================================================================
 
 OUTPUT_DIR = Path("score_output")
 
@@ -169,6 +151,8 @@ def write_output(state: dict):
     files = {
         "p1_name.txt": state.get("p1_name", "P1"),
         "p2_name.txt": state.get("p2_name", "P2"),
+        "p1_char.txt": state.get("p1_char", ""),
+        "p2_char.txt": state.get("p2_char", ""),
         "score.txt": state.get("set_score", "0 - 0").replace("-", " - "),
         "p1_score.txt": str(state.get("p1_score", 0)),
         "p2_score.txt": str(state.get("p2_score", 0)),
@@ -195,16 +179,11 @@ def clear_output():
         "games": [],
     })
 
-
-# ===================================================================
-# MAIN LOOP
-# ===================================================================
-
 def run_live(
     host: str = "localhost",
     port: int = 4455,
     password: str = "",
-    source_name: str = None,
+    source_name: str = None, # type: ignore
     best_of: int = 5,
     poll_interval: float = 2.0,
 ):
@@ -218,7 +197,7 @@ def run_live(
 
     print(f"Connecting to OBS WebSocket at {host}:{port}...")
     try:
-        client = obs.ReqClient(
+        client = obs.ReqClient( # type: ignore
             host=host,
             port=port,
             password=password or "",
@@ -244,49 +223,56 @@ def run_live(
     clear_output()
 
     last_score = ""
-    frames_without_stage_select = 0
+    poll_count = 0
 
     try:
         while True:
+            poll_count += 1
             frame = capture_frame_obs(client, source_name)
+
             if frame is None:
+                print(f"[poll #{poll_count}] Frame capture returned None")
                 time.sleep(poll_interval)
                 continue
 
-            if not is_stage_select(frame):
-                frames_without_stage_select += 1
-                # Don't spam, just note occasionally
-                if frames_without_stage_select == 1:
-                    print("[waiting] Not on stage select screen...")
-                time.sleep(poll_interval)
-                continue
+            h, w = frame.shape[:2]
 
-            frames_without_stage_select = 0
+            if is_stage_select(frame):
+                print(f"[poll #{poll_count}] Stage select detected! ({w}x{h})")
 
-            # Run score detection
-            state = tracker.update(frame)
-            score_str = state["set_score"]
+                state = tracker.update(frame)
+                score_str = state["set_score"]
 
-            # Only write/log when score changes
-            if score_str != last_score or last_score == "":
                 p1 = state["p1_name"] or "P1"
                 p2 = state["p2_name"] or "P2"
-                print(f"[update] {p1} [{score_str}] {p2}")
+                p1c = state.get("p1_char", "")
+                p2c = state.get("p2_char", "")
+                char_info = ""
+                if p1c or p2c:
+                    char_info = f"  ({p1c} vs {p2c})"
+                print(f"[update] {p1} [{score_str}] {p2}{char_info}")
 
                 for g in state["games"]:
                     winner = p1 if g["winner"] == "p1" else p2
-                    print(f"         Game {g['game']}: {winner}")
+                    w_char = g.get("p1_char") if g["winner"] == "p1" else g.get("p2_char")
+                    char_str = f" {w_char}" if w_char else ""
+                    print(f"         Game {g['game']}: {winner}{char_str}")
 
-                write_output(state)
-                last_score = score_str
+                if score_str != last_score or last_score == "":
+                    write_output(state)
+                    last_score = score_str
 
-            # Auto-detect new set: if score resets and names change
-            if (state["p1_score"] == 0 and state["p2_score"] == 0
-                    and last_score not in ("", "0-0")):
-                print("\n[reset] New set detected")
-                tracker.reset()
-                state = tracker.update(frame)
-                last_score = ""
+                # Auto-detect new set: if score resets and names change
+                if (state["p1_score"] == 0 and state["p2_score"] == 0
+                        and last_score not in ("", "0-0")):
+                    print("\n[reset] New set detected")
+                    tracker.reset()
+                    state = tracker.update(frame)
+                    last_score = ""
+
+            else:
+                if poll_count % 5 == 1:
+                    print(f"[poll #{poll_count}] Frame {w}x{h} - waiting...")
 
             time.sleep(poll_interval)
 
